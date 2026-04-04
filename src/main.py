@@ -1,9 +1,20 @@
+from itertools import zip_longest
 from pathlib import Path
 import time
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
+
+from hand_analysis import (
+    PinchHysteresis,
+    PINCH_RATIO_OFF,
+    PINCH_RATIO_ON,
+    finger_states,
+    gesture_from_fingers,
+    handedness_display,
+    thumb_pinch_info,
+)
 
 
 # ---------- Paths ----------
@@ -56,6 +67,112 @@ def draw_hand_landmarks(frame, hand_landmarks_list):
             cv2.line(frame, (x1, y1), (x2, y2), (0, 200, 255), 2)
 
 
+# Fingertip indices: thumb, index, middle, ring, pinky
+_FINGERTIP_INDICES = (4, 8, 12, 16, 20)
+_FINGERTIP_LABELS = ("T", "I", "M", "R", "P")
+
+
+def draw_finger_tip_markers(frame, hand_landmarks, fingers_up):
+    """Colored ring and label at each fingertip: green = up, red = down."""
+    frame_h, frame_w, _ = frame.shape
+    for tip_idx, label, up in zip(_FINGERTIP_INDICES, _FINGERTIP_LABELS, fingers_up):
+        lm = hand_landmarks[tip_idx]
+        px = int(lm.x * frame_w)
+        py = int(lm.y * frame_h)
+        color = (0, 255, 0) if up else (0, 0, 255)
+        cv2.circle(frame, (px, py), 11, color, 2, cv2.LINE_AA)
+        mark = "^" if up else "v"
+        cv2.putText(
+            frame,
+            f"{label}{mark}",
+            (px + 10, py - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+
+def draw_pinch_line(frame, hand_landmarks, pinch_active, target_tip_idx):
+    """Line thumb tip → chosen fingertip; style reflects pinch active (closest finger each frame)."""
+    frame_h, frame_w, _ = frame.shape
+    t = hand_landmarks[4]
+    other = hand_landmarks[target_tip_idx]
+    p1 = (int(t.x * frame_w), int(t.y * frame_h))
+    p2 = (int(other.x * frame_w), int(other.y * frame_h))
+    color = (0, 255, 200) if pinch_active else (100, 100, 100)
+    thickness = 3 if pinch_active else 1
+    cv2.line(frame, p1, p2, color, thickness, cv2.LINE_AA)
+
+
+_HUD_LINE_GAP = 28
+_HUD_LINES_PER_HAND = 4
+
+
+def draw_hand_hud_block(
+    frame,
+    fingers_up,
+    gesture,
+    pinch_active,
+    ratio,
+    hand_label,
+    pinch_finger_name,
+    y_start,
+):
+    """One hand: label, fingers, gesture, pinch (with closest-finger name)."""
+    y = y_start
+    labels = _FINGERTIP_LABELS
+    finger_str = " ".join(f"{lab}{'^' if u else 'v'}" for lab, u in zip(labels, fingers_up))
+    gesture_txt = gesture if gesture else "-"
+    pinch_word = "ON" if pinch_active else "off"
+
+    lines = [
+        f"Hand: {hand_label}",
+        f"Fingers: {finger_str}",
+        f"Gesture: {gesture_txt}",
+        (
+            f"Pinch: {pinch_word} ({pinch_finger_name})  ratio: {ratio:.3f}  "
+            # f"thr {PINCH_RATIO_ON:.2f}/{PINCH_RATIO_OFF:.2f}"
+        ),
+    ]
+    for line in lines:
+        cv2.putText(
+            frame,
+            line,
+            (10, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 0),
+            3,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            frame,
+            line,
+            (10, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        y += _HUD_LINE_GAP
+
+
+def draw_fps_line(frame, fps, y):
+    cv2.putText(
+        frame,
+        f"FPS: {fps:.1f}",
+        (10, y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (0, 255, 0),
+        2,
+        cv2.LINE_AA,
+    )
+
+
 def main():
     # Check model exists
     if not MODEL_PATH.exists():
@@ -69,7 +186,7 @@ def main():
     options = vision.HandLandmarkerOptions(
         base_options=base_options,
         running_mode=vision.RunningMode.VIDEO,
-        num_hands=1,
+        num_hands=2,
         min_hand_detection_confidence=0.5,
         min_hand_presence_confidence=0.5,
         min_tracking_confidence=0.5,
@@ -89,6 +206,10 @@ def main():
         return
 
     prev_time = time.time()
+    pinch_hysteresis = [
+        PinchHysteresis(on_threshold=PINCH_RATIO_ON, off_threshold=PINCH_RATIO_OFF),
+        PinchHysteresis(on_threshold=PINCH_RATIO_ON, off_threshold=PINCH_RATIO_OFF),
+    ]
 
     while True:
         success, frame = cap.read()
@@ -96,8 +217,8 @@ def main():
             print("Failed to read frame from webcam.")
             break
 
-        # Mirror image so it feels natural
-        frame = cv2.flip(frame, 1)
+        # Mirror image so it feels natural, comment or uncomment based on camera mirror settings.
+        # frame = cv2.flip(frame, 1)
 
         # Convert BGR (OpenCV) -> RGB (MediaPipe expects RGB)
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -112,43 +233,61 @@ def main():
         # Detect landmarks
         result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-        # This variable now "holds the data" for the current frame
-        current_hand_data = None
-
-        if result.hand_landmarks:
-            current_hand_data = result.hand_landmarks[0]
-
-            # Draw the landmarks
-            draw_hand_landmarks(frame, result.hand_landmarks)
-
-            # Example: show fingertip coordinates for index, middle, ring
-            index_tip = current_hand_data[8]
-            middle_tip = current_hand_data[12]
-            ring_tip = current_hand_data[16]
-
-            text_1 = f"Index:  x={index_tip.x:.3f} y={index_tip.y:.3f} z={index_tip.z:.3f}"
-            text_2 = f"Middle: x={middle_tip.x:.3f} y={middle_tip.y:.3f} z={middle_tip.z:.3f}"
-            text_3 = f"Ring:   x={ring_tip.x:.3f} y={ring_tip.y:.3f} z={ring_tip.z:.3f}"
-
-            cv2.putText(frame, text_1, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-            cv2.putText(frame, text_2, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-            cv2.putText(frame, text_3, (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-
-            # Optional terminal debug
-            print(
-                f"Index({index_tip.x:.3f}, {index_tip.y:.3f}, {index_tip.z:.3f}) | "
-                f"Middle({middle_tip.x:.3f}, {middle_tip.y:.3f}, {middle_tip.z:.3f}) | "
-                f"Ring({ring_tip.x:.3f}, {ring_tip.y:.3f}, {ring_tip.z:.3f})",
-                end="\r"
-            )
-
-        # FPS display
         current_time = time.time()
         fps = 1.0 / max(current_time - prev_time, 1e-6)
         prev_time = current_time
 
-        cv2.putText(frame, f"FPS: {fps:.1f}", (10, 130),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        if result.hand_landmarks:
+            n_hands = len(result.hand_landmarks)
+            handedness_list = result.handedness if result.handedness else []
+
+            for j in range(n_hands, len(pinch_hysteresis)):
+                pinch_hysteresis[j].reset()
+
+            draw_hand_landmarks(frame, result.hand_landmarks)
+
+            y_hud = 24
+            for hand_idx, (landmarks, handedness) in enumerate(
+                zip_longest(
+                    result.hand_landmarks,
+                    handedness_list,
+                    fillvalue=None,
+                )
+            ):
+                fingers = finger_states(
+                    landmarks,
+                    handedness,
+                    mirror_horizontal=True,
+                )
+                gesture = gesture_from_fingers(fingers)
+                pinch = thumb_pinch_info(landmarks)
+                pinch_on = pinch_hysteresis[hand_idx].update(pinch.min_ratio)
+                hand_hud = handedness_display(handedness)
+
+                draw_pinch_line(
+                    frame,
+                    landmarks,
+                    pinch_on,
+                    pinch.closest_tip_index,
+                )
+                draw_finger_tip_markers(frame, landmarks, fingers)
+                draw_hand_hud_block(
+                    frame,
+                    fingers,
+                    gesture,
+                    pinch_on,
+                    pinch.min_ratio,
+                    hand_hud,
+                    pinch.finger_name,
+                    y_hud,
+                )
+                y_hud += _HUD_LINES_PER_HAND * _HUD_LINE_GAP
+
+            draw_fps_line(frame, fps, y_hud + 4)
+        else:
+            for ph in pinch_hysteresis:
+                ph.reset()
+            draw_fps_line(frame, fps, 28)
 
         # Show frame
         cv2.imshow(window_name, frame)
